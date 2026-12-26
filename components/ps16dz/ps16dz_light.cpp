@@ -131,7 +131,6 @@ void PS16DZLight::dump_config() {
   ESP_LOGCONFIG(TAG, "PS-16-DZ dimmer (Nuvoton UART)");
   ESP_LOGCONFIG(TAG, "  Physical brightness range: %u-%u%%",
                 static_cast<unsigned>(min_value_), static_cast<unsigned>(max_value_));
-  this->check_uart_settings(19200);
 }
 
 }  // namespace ps16dz
