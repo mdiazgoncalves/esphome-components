@@ -1,247 +1,138 @@
-/*
-  ps16dz_light.cpp - PS-16-DZ Dimmer support for ESPHome
-
-  Copyright © 2021 Alexander Ryazanov
-
-  Permission is hereby granted, free of charge, to any person obtaining a copy of this software
-  and associated documentation files (the “Software”), to deal in the Software without
-  restriction, including without limitation the rights to use, copy, modify, merge, publish,
-  distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom
-  the Software is furnished to do so, subject to the following conditions:
-  The above copyright notice and this permission notice shall be included in all copies or
-  substantial portions of the Software.
-  THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
-  BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
-  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-  -----
-
-  If modifying this file, in addition to the license above, please ensure to include links back to the original code:
-  https://github.com/arendst/Tasmota/blob/development/tasmota/xdrv_19_ps16dz_dimmer.ino
-  https://github.com/alryaz/esphome-components/blob/main/components/sonoff_d1/README.md
-
-  -----
-
-  THANK YOU!
-  Thanks to the team over at Tasmota for providing the serial codes to control the dimmer!
-  View the source: https://github.com/arendst/Tasmota/blob/development/tasmota/xdrv_19_ps16dz_dimmer.ino
-*/
-
+// SPDX-License-Identifier: MIT
+// Original component: Copyright (c) 2021 Alexander Ryazanov
 #include "ps16dz_light.h"
 
-namespace esphome
-{
-    namespace ps16dz
-    {
+#include "esphome/core/hal.h"
+#include "esphome/core/log.h"
 
-        static const char *const TAG = "ps16dz";
+namespace esphome {
+namespace ps16dz {
+static const char *const TAG = "ps16dz";
 
-        void PS16DZLight::serial_send_(const char *tx_buffer)
-        {
-            ESP_LOGD(TAG, "Ctrl: %s", tx_buffer);
+light::LightTraits PS16DZLight::get_traits() {
+  light::LightTraits traits;
+  traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
+  return traits;
+}
 
-            this->write_str(tx_buffer);
-            this->write_byte(0x1B);
-            this->flush();
-        }
+void PS16DZLight::send_frame_(const char *message) {
+  this->write_str(message);
+  this->write_byte(FRAME_END);
+  // Do not wait for UART transmission to complete in the main loop.
+}
 
-        void PS16DZLight::serial_send_ok_()
-        {
-            char tx_buffer[16];
-            snprintf(
-                tx_buffer,
-                sizeof(tx_buffer),
-                "AT+SEND=ok");
-            this->serial_send_(tx_buffer);
-        }
+void PS16DZLight::write_state(light::LightState *state) {
+  // Send the final target, not every intermediate value of a software fade.
+  // Brightness is retained by ESPHome while off.
+  const bool on = state->remote_values.is_on();
+  const uint8_t brightness = physical_brightness(
+      state->gamma_correct_lut(state->remote_values.get_brightness()),
+      min_value_, max_value_);
 
-        light::LightTraits PS16DZLight::get_traits()
-        {
-            auto traits = light::LightTraits();
-            traits.set_supported_color_modes({light::ColorMode::BRIGHTNESS});
-            return traits;
-        }
+  if (suppress_report_write_) {
+    suppress_report_write_ = false;
+    if (report_switch_ == on && (!on || report_brightness_ == brightness))
+      return;
+  }
+  if (have_switch_ && last_switch_ == on &&
+      (!on || (have_brightness_ && last_brightness_ == brightness)))
+    return;
 
-        void PS16DZLight::write_state(light::LightState *state)
-        {
-            bool new_binary;
-            float esphome_brightness;
+  char command[FRAME_CAPACITY];
+  if (!format_update(command, sizeof(command), ++sequence_, on, brightness)) {
+    ESP_LOGW(TAG, "Cannot encode requested dimmer state");
+    return;
+  }
+  send_frame_(command);
+  have_switch_ = true;
+  last_switch_ = on;
+  if (on) {
+    have_brightness_ = true;
+    last_brightness_ = brightness;
+  }
+}
 
-            state->current_values_as_binary(&new_binary);
-            state->current_values_as_brightness(&esphome_brightness);
+void PS16DZLight::handle_frame_(const Frame &frame) {
+  switch (frame.kind) {
+    case FrameKind::RESULT:
+      // Preserve the established driver behaviour: a RESULT is not a state report.
+      return;
+    case FrameKind::SETTINGS_ENTER:
+      if (!in_settings_mode_) {
+        in_settings_mode_ = true;
+        settings_enter_callback_.call();
+      }
+      return;
+    case FrameKind::SETTINGS_EXIT:
+      if (in_settings_mode_) {
+        in_settings_mode_ = false;
+        settings_exit_callback_.call();
+      }
+      return;
+    case FrameKind::INVALID:
+      ESP_LOGV(TAG, "Ignored invalid UART frame");
+      return;
+    case FrameKind::UPDATE:
+      break;
+  }
 
-            const uint8_t new_brightness = (uint8_t)remap<float, float>(
-                esphome_brightness,
-                0.0, 1.0,
-                (float)this->min_value_,
-                (float)this->max_value_);
+  // The documented protocol acknowledges valid reports. Do not send an UPDATE
+  // back just because a panel button changed the physical state.
+  send_frame_("AT+SEND=ok");
 
-            char tx_buffer[80];
-            snprintf(
-                tx_buffer,
-                sizeof(tx_buffer),
-                "AT+UPDATE=\"sequence\":\"%lld\",\"switch\":\"%s\",\"bright\":%d",
-                ++this->sequence_number,
-                new_binary ? "on" : "off",
-                new_brightness);
+  if (frame.has_switch) {
+    have_switch_ = true;
+    last_switch_ = frame.on;
+  }
+  if (frame.has_brightness && frame.brightness != 0) {
+    have_brightness_ = true;
+    last_brightness_ = frame.brightness;
+  }
+  if (state_ == nullptr) return;
 
-            this->serial_send_(tx_buffer);
+  const bool on = frame.has_switch ? frame.on : state_->remote_values.is_on();
+  const float level = frame.has_brightness && frame.brightness != 0
+      ? state_->gamma_uncorrect_lut(logical_brightness(frame.brightness, max_value_))
+      : state_->remote_values.get_brightness();
 
-            this->last_binary_ = new_binary;
-            this->last_brightness_ = new_brightness;
-        }
+  // A LightCall also runs the normal ESPHome state publication and persistence.
+  // Suppress only the matching scheduled write, not a later different command
+  // issued by Home Assistant or by an automation reacting to the report.
+  if (on == state_->remote_values.is_on() &&
+      level == state_->remote_values.get_brightness()) return;
 
-        void PS16DZLight::dump_config()
-        {
-            ESP_LOGCONFIG(TAG, "PS-16-DZ Dimmer: '%s'", this->state_ ? this->state_->get_name().c_str() : "");
-            ESP_LOGCONFIG(TAG, "  Minimal brightness: %d", this->min_value_);
-            ESP_LOGCONFIG(TAG, "  Maximal brightness: %d", this->max_value_);
-        }
+  suppress_report_write_ = true;
+  report_switch_ = on;
+  report_brightness_ = physical_brightness(state_->gamma_correct_lut(level),
+                                            min_value_, max_value_);
+  auto call = state_->make_call();
+  call.set_color_mode(light::ColorMode::BRIGHTNESS);
+  call.set_state(on);
+  call.set_brightness(level);
+  call.set_transition_length(0);
+  call.perform();
+}
 
-        void PS16DZLight::loop()
-        {
-            uint8_t serial_in_byte;
-            while (this->available())
-            {
-                this->read_byte(&serial_in_byte);
-                if (serial_in_byte != 0x1B)
-                {
-                    // read another character of the message (0x1B is stop sign)
-                    if (serial_in_byte < 0x80)
-                    {
-                        // consider only printable characters
-                        if (this->read_pos_ == PS16DZ_READ_BUFFER_LENGTH)
-                        {
-                            this->read_pos_ = 0;
-                        }
-                        if ((this->read_pos_ > 0) || ('A' == serial_in_byte))
-                        {
-                            this->read_buffer_[this->read_pos_++] = serial_in_byte;
-                        }
-                    }
-                }
-                else
-                {
-                    // message is finished, attempt to parse
-                    this->read_buffer_[this->read_pos_++] = 0x00;
+void PS16DZLight::loop() {
+  const uint32_t now = millis();
+  if (static_cast<uint32_t>(now - last_rx_ms_) > 250U) reader_.reset();
 
-                    ESP_LOGD(TAG, "Rcvd %s", this->read_buffer_);
+  // Limit work per scheduler pass, independently of incoming UART traffic.
+  for (unsigned i = 0; i < 128 && this->available(); ++i) {
+    uint8_t byte;
+    if (!this->read_byte(&byte)) break;
+    last_rx_ms_ = now;
+    Frame frame;
+    if (reader_.feed(byte, frame)) handle_frame_(frame);
+  }
+}
 
-                    if (!strncmp(this->read_buffer_ + 3, "RESULT", 6))
-                    {
-                    }
-                    else if (!strncmp(this->read_buffer_ + 3, "UPDATE", 6))
-                    {
-                        char *end_str;
-                        char *string = this->read_buffer_ + 10;
-                        char *token = strtok_r(string, ",", &end_str);
+void PS16DZLight::dump_config() {
+  ESP_LOGCONFIG(TAG, "PS-16-DZ dimmer (Nuvoton UART)");
+  ESP_LOGCONFIG(TAG, "  Physical brightness range: %u-%u%%",
+                static_cast<unsigned>(min_value_), static_cast<unsigned>(max_value_));
+  this->check_uart_settings(19200);
+}
 
-                        // prepare state
-                        bool new_binary = this->last_binary_;
-                        uint8_t new_brightness = this->last_brightness_;
-
-                        while (token != nullptr)
-                        {
-                            char *end_token;
-                            char *token2 = strtok_r(token, ":", &end_token);
-                            char *token3 = strtok_r(nullptr, ":", &end_token);
-
-                            if (!strncmp(token2, "\"switch\"", 8))
-                            {
-                                new_binary = !strncmp(token3, "\"on\"", 4);
-                                // ESP_LOGD(TAG, "New state %d", new_state);
-                            }
-                            else if (!strncmp(token2, "\"bright\"", 8))
-                            {
-                                // clamp new brightness value if required
-                                new_brightness = (uint8_t)atoi(token3);
-
-                                if (new_brightness > this->max_value_)
-                                {
-                                    ESP_LOGD(TAG, "Brightness clamped down: %d -> %d", new_brightness, this->max_value_);
-                                    new_brightness = this->max_value_;
-                                }
-                                else if (new_brightness < this->min_value_)
-                                {
-                                    ESP_LOGD(TAG, "Brightness clamped up: %d -> %d", new_brightness, this->min_value_);
-                                    new_brightness = this->min_value_;
-                                }
-                            }
-                            else if (!strncmp(token2, "\"sequence\"", 10))
-                            {
-                                // ...
-                            }
-                            token = strtok_r(nullptr, ",", &end_str);
-                        }
-
-                        if (this->last_brightness_ == new_brightness)
-                        {
-                            // ESP_LOGD(TAG, "Update");
-                            this->serial_send_ok_();
-                        }
-
-                        if (new_binary != this->last_binary_)
-                        {
-                            auto call = this->state_->make_call();
-                            call.set_state(new_binary);
-
-                            if (!new_binary)
-                            {
-                                call.set_transition_length(0);
-                            }
-
-                            call.perform();
-                        }
-                        else if (new_brightness != this->last_brightness_)
-                        {
-                            float esphome_brightness = remap<float, float>(
-                                (float)new_brightness,
-                                (float)this->min_value_,
-                                (float)this->max_value_,
-                                0.0, 1.0);
-                            auto call = this->state_->make_call();
-                            call.set_brightness(esphome_brightness);
-                            call.set_state(esphome_brightness != 0);
-                            call.set_transition_length(0);
-                            call.perform();
-                        }
-                    }
-                    else if (!strncmp(this->read_buffer_ + 3, "SETTING", 7))
-                    {
-                        if (strncmp(this->read_buffer_ + 10, "=exit", 5))
-                        {
-                            if (!this->in_settings_mode_)
-                            {
-                                this->in_settings_mode_ = true;
-                                ESP_LOGD(TAG, "Entered settings mode");
-                                this->settings_enter_callback_.call();
-                            }
-                        }
-                        else
-                        {
-                            this->in_settings_mode_ = false;
-                            ESP_LOGD(TAG, "Exited settings mode");
-                            this->settings_exit_callback_.call();
-                        }
-                    }
-
-                    // clear read
-                    memset(this->read_buffer_, 0, PS16DZ_READ_BUFFER_LENGTH);
-                    this->read_pos_ = 0;
-                }
-            }
-        }
-
-        void PS16DZLight::add_on_settings_enter_callback(std::function<void()> &&callback)
-        {
-            this->settings_enter_callback_.add(std::move(callback));
-        }
-
-        void PS16DZLight::add_on_settings_exit_callback(std::function<void()> &&callback)
-        {
-            this->settings_exit_callback_.add(std::move(callback));
-        }
-    } // namespace ps16dz
-} // namespace esphome
+}  // namespace ps16dz
+}  // namespace esphome
